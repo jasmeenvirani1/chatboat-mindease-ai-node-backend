@@ -17,6 +17,9 @@ const SubscriptionPlanSchema = new Schema(
     features: { type: [String], default: [] },
     isPopular: { type: Boolean, default: false },
     isActive: { type: Boolean, default: true },
+    // Set when this row is generated from a Region pricing document. Such a
+    // row is edited only through that document, never directly.
+    managedBy: { type: Schema.Types.ObjectId, ref: "RegionPricing", default: null, index: true },
   },
   { timestamps: true },
 );

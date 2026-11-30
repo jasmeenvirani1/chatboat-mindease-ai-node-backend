@@ -18,6 +18,7 @@ const CaseController = require("../controllers/casesController.js");
 const HeadlineController = require("../controllers/headlineController.js");
 const SubscriptionPlansController = require("../controllers/subscriptionPlansController.js");
 const VocabularyController = require("../controllers/vocabularyController.js");
+const { RegionPricingController } = require("../controllers/regionPricingController.js");
 const {
   createTarotHistory,
 } = require("../controllers/tarotCategoryController.js");
@@ -175,6 +176,13 @@ router.delete(
 );
 
 // Vocabulary Routes
+// Region pricing: one document per region holds Pro + Global, monthly + yearly.
+router.get("/regionPricing", requireAdmin, RegionPricingController.list);
+router.post("/regionPricing/add", requireAdmin, RegionPricingController.create);
+router.put("/regionPricing/:id/update", requireAdmin, RegionPricingController.update);
+router.patch("/regionPricing/:id/toggle", requireAdmin, RegionPricingController.toggle);
+router.delete("/regionPricing/:id/delete", requireAdmin, RegionPricingController.remove);
+
 router.get("/vocabulary/latest", VocabularyController.getLatestVocabulary);
 router.get("/vocabulary/:id", VocabularyController.getVocabularyById);
 router.put("/vocabulary/:id/update", requireAdmin, VocabularyController.updateVocabulary);
