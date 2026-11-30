@@ -1,5 +1,57 @@
 const SubscriptionPlans = require("../models/SubscriptionPlansModel");
 const logger = require("../helper/logger");
+const { parsePlanPrice, resolveDuration } = require("../helper/planPricing");
+const { isManagedPlan, regionIsManaged } = require("./regionPricingController");
+
+const MANAGED_MESSAGE = "This plan is generated from Region pricing. Edit it there.";
+
+const TIERS = ["pro", "global", ""];
+// "pro_plus" exists on older China plans; it may stay but cannot be newly chosen.
+
+/**
+ * Checks the fields that drive money movement before they are saved, so a bad
+ * admin entry ("$19", an unreadable cadence, a made-up currency) is refused
+ * here instead of failing at a customer's checkout. Returns an error message,
+ * or null when the plan is sound.
+ */
+function validatePlanFields(plan) {
+  if (plan.price !== undefined && parsePlanPrice(plan.price) === null) {
+    return 'Price must be a plain number, for example "7.99" (no currency symbol).';
+  }
+  if (plan.billingCadence !== undefined && !resolveDuration(plan.billingCadence)) {
+    return 'Billing cadence must read like "per month" or "per year".';
+  }
+  if (plan.tier !== undefined && !TIERS.includes(plan.tier)) {
+    return 'Tier must be "pro", "global" or empty.';
+  }
+  if (plan.currency !== undefined && !/^[a-z]{3}$/.test(plan.currency)) {
+    return "Currency must be a 3-letter ISO code, for example USD or INR.";
+  }
+  return null;
+}
+
+/** Trim and lowercase the identifying fields so "India " and "india" are one region. */
+function normalizeKeyFields(fields) {
+  const out = { ...fields };
+  if (out.region !== undefined) out.region = String(out.region).trim().toLowerCase();
+  if (out.tier !== undefined) out.tier = String(out.tier).trim().toLowerCase();
+  if (out.currency !== undefined) out.currency = String(out.currency).trim().toLowerCase();
+  if (out.billingCadence !== undefined) out.billingCadence = String(out.billingCadence).trim();
+  return out;
+}
+
+/** True when another plan already sells this tier in this region, currency and cadence. */
+async function isDuplicateTierPlan(plan, excludeId) {
+  if (!plan.tier) return false;
+  const found = await SubscriptionPlans.findOne({
+    ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+    tier: plan.tier,
+    region: plan.region || "",
+    currency: plan.currency || "usd",
+    billingCadence: new RegExp(`^${String(plan.billingCadence || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i"),
+  }).lean();
+  return !!found;
+}
 
 const SubscriptionPlansController = {
   // 1) CREATE
@@ -44,13 +96,34 @@ const SubscriptionPlansController = {
         });
       }
 
+      const fields = normalizeKeyFields({
+        price,
+        billingCadence: normalizedCadence,
+        tier,
+        currency,
+        region,
+      });
+      const invalid = validatePlanFields(fields);
+      if (invalid) {
+        return res.status(400).json({ success: false, message: invalid });
+      }
+      if ((fields.tier === "pro" || fields.tier === "global" || fields.tier === "") && fields.region !== undefined && fields.tier !== undefined && (await regionIsManaged(fields.region))) {
+        return res.status(409).json({ success: false, message: "This region is priced in Region pricing. Add or edit its plans there." });
+      }
+      if (await isDuplicateTierPlan(fields)) {
+        return res.status(409).json({
+          success: false,
+          message: "A plan for this tier, region, currency and cadence already exists. Edit it instead.",
+        });
+      }
+
       const plan = await SubscriptionPlans.create({
         planName: normalizedPlanName,
         price,
-        billingCadence: normalizedCadence,
-        ...(tier !== undefined && { tier }),
-        ...(currency !== undefined && { currency }),
-        ...(region !== undefined && { region }),
+        billingCadence: fields.billingCadence,
+        ...(fields.tier !== undefined && { tier: fields.tier }),
+        ...(fields.currency !== undefined && { currency: fields.currency }),
+        ...(fields.region !== undefined && { region: fields.region }),
         highlight,
         features: Array.isArray(features) ? features : features ? [features] : [],
         isPopular: normalizedIsPopular,
@@ -130,6 +203,9 @@ const SubscriptionPlansController = {
         "popular",
         "isActive",
         "active",
+        "region",
+        "tier",
+        "currency",
       ];
       const updates = {};
 
@@ -166,6 +242,31 @@ const SubscriptionPlansController = {
         });
       }
 
+      Object.assign(updates, normalizeKeyFields(updates));
+
+      const existing = await SubscriptionPlans.findById(req.params.id).lean();
+      if (existing?.managedBy) {
+        return res.status(409).json({ success: false, message: MANAGED_MESSAGE });
+      }
+      // Saving a plan that already carries an older tier value ("pro_plus")
+      // without changing it must not be refused.
+      if (existing && updates.tier !== undefined && updates.tier === (existing.tier || "")) {
+        delete updates.tier;
+      }
+      const invalid = validatePlanFields(updates);
+      if (invalid) {
+        return res.status(400).json({ success: false, message: invalid });
+      }
+
+      // Check the plan as it will look after the edit, so changing only the
+      // region cannot collide with a plan that already exists there.
+      if (existing && (await isDuplicateTierPlan({ ...existing, ...updates }, existing._id))) {
+        return res.status(409).json({
+          success: false,
+          message: "Another plan already sells this tier in this region, currency and cadence.",
+        });
+      }
+
       const plan = await SubscriptionPlans.findByIdAndUpdate(
         req.params.id,
         { $set: updates },
@@ -196,6 +297,9 @@ const SubscriptionPlansController = {
   // 5) DELETE BY ID
   deletePlanById: async (req, res) => {
     try {
+      if (await isManagedPlan(req.params.id)) {
+        return res.status(409).json({ success: false, message: MANAGED_MESSAGE });
+      }
       const plan = await SubscriptionPlans.findByIdAndDelete(req.params.id);
 
       if (!plan) {
