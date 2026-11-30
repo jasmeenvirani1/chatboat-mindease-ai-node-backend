@@ -126,4 +126,3 @@ module.exports = {
   isFreePlan,
   resolveSubscriptionStart,
 };
-  ZERO_DECIMAL,
