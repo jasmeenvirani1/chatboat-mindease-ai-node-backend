@@ -1,4 +1,5 @@
 const OpenAI = require("openai");
+const gemini = require("./geminiService");
 
 // Sibling to geminiService.js: same exports, same message shape in/out,
 // same retry/backoff/error-wrapping behavior — talks to DeepSeek's native
@@ -8,25 +9,17 @@ const OpenAI = require("openai");
 const DEEPSEEK_BASE_URL =
   process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com";
 const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || "deepseek-flash";
-const DEEPSEEK_TIMEOUT_MS = Number(process.env.DEEPSEEK_TIMEOUT_MS) || 60000;
+// Kept short: if DeepSeek is slow or down we want to reach the Gemini fallback quickly.
+const DEEPSEEK_TIMEOUT_MS = Number(process.env.DEEPSEEK_TIMEOUT_MS) || 25000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// 2 attempts only: a failed request falls back to Gemini, so long retry
+// chains would just make the user wait.
 function getRetryConfig() {
-  const maxAttempts = 4;
-  const baseDelayMs = 500;
-  const maxDelayMs = 8000;
-
-  return {
-    maxAttempts:
-      Number.isFinite(maxAttempts) && maxAttempts > 0 ? maxAttempts : 3,
-    baseDelayMs:
-      Number.isFinite(baseDelayMs) && baseDelayMs >= 0 ? baseDelayMs : 500,
-    maxDelayMs:
-      Number.isFinite(maxDelayMs) && maxDelayMs > 0 ? maxDelayMs : 8000,
-  };
+  return { maxAttempts: 2, baseDelayMs: 500, maxDelayMs: 2000 };
 }
 
 function getErrorStatusCode(err) {
@@ -43,6 +36,8 @@ function getErrorStatusCode(err) {
 
 function isRetryableDeepseekError(err) {
   const status = getErrorStatusCode(err);
+  // 402 = balance exhausted: retrying is pointless, fall back to Gemini right away.
+  if (Number(status) === 402) return false;
   if ([429, 500, 502, 503, 504].includes(Number(status))) return true;
 
   const message = String(err?.message || err?.toString?.() || "").toLowerCase();
@@ -248,7 +243,7 @@ function trimToLastSentence(text) {
   return end > 0 ? text.slice(0, end).trimEnd() : trimmed;
 }
 
-const generateDeepseekResponse = async (messages, options = {}) => {
+const callDeepseek = async (messages, options = {}) => {
   try {
     const { client, deepseek_model } = getDeepseekClient();
     const { messages: dsMessages } = resolveCacheMessages({
@@ -296,7 +291,7 @@ const generateDeepseekResponse = async (messages, options = {}) => {
   }
 };
 
-const generateDeepseekResponseStream = async (messages, options = {}) => {
+const callDeepseekStream = async (messages, options = {}) => {
   try {
     const { client, deepseek_model } = getDeepseekClient();
     const { messages: dsMessages } = resolveCacheMessages({
@@ -405,6 +400,43 @@ const generateDeepseekResponseStream = async (messages, options = {}) => {
     }
     throw error;
   }
+};
+
+// ---------------------------------------------------------------------------
+// Fallback to Gemini (OpenRouter)
+// If DeepSeek fails (balance/limit reached, rate limit, outage, timeout) we
+// answer with Gemini instead, so the site never breaks because of DeepSeek.
+// ---------------------------------------------------------------------------
+
+const generateDeepseekResponse = async (messages, options = {}) => {
+  try {
+    return await callDeepseek(messages, options);
+  } catch (err) {
+    console.warn(
+      `[LLM] DeepSeek failed (${err.message}). Using Gemini instead.`,
+    );
+    return gemini.generateGeminiResponse(messages, options);
+  }
+};
+
+const generateDeepseekResponseStream = async (messages, options = {}) => {
+  async function* stream() {
+    let sentAnyText = false;
+    try {
+      for await (const chunk of await callDeepseekStream(messages, options)) {
+        sentAnyText = true;
+        yield chunk;
+      }
+    } catch (err) {
+      // If text already reached the user we can't switch models mid-reply.
+      if (sentAnyText) throw err;
+      console.warn(
+        `[LLM] DeepSeek stream failed (${err.message}). Using Gemini instead.`,
+      );
+      yield* await gemini.generateGeminiResponseStream(messages, options);
+    }
+  }
+  return stream();
 };
 
 module.exports = {
