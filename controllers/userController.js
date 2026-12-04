@@ -592,7 +592,7 @@ const userController = {
       } else {
         // Save OTP for unregistered emails
         await TempOtp.findOneAndUpdate(
-          { email: email.toLowerCase() },
+          { email: email.trim().toLowerCase() },
           { otp, otpExpiry },
           { upsert: true, new: true },
         );
@@ -622,18 +622,22 @@ const userController = {
       return res.status(400).json({ error: "Email and OTP are required" });
     }
 
+    // Find the account the same way sendOtp does (any case, outer spaces ignored)
+    const tempEmail = email.trim().toLowerCase();
+    const code = String(otp).trim();
+
     // Try matching registered user OTP
     let user = await User.findOne({
-      email: email.toLowerCase(),
-      otp,
+      email: emailMatcher(email),
+      otp: code,
       otpExpiry: { $gt: Date.now() },
     });
 
     if (!user) {
       // Check in TempOtp collection for unregistered email
       const tempOtp = await TempOtp.findOne({
-        email: email.toLowerCase(),
-        otp,
+        email: tempEmail,
+        otp: code,
         otpExpiry: { $gt: Date.now() },
       });
 
@@ -642,7 +646,7 @@ const userController = {
       }
 
       // Remove temp OTP so it cannot be reused
-      await TempOtp.deleteOne({ email: email.toLowerCase() });
+      await TempOtp.deleteOne({ email: tempEmail });
 
       return res.json({
         message: "OTP verified (unregistered email)",
